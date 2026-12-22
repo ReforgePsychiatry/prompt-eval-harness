@@ -1,0 +1,64 @@
+name: Weekly eval
+
+on:
+  workflow_dispatch: {}
+
+concurrency:
+  group: weekly-eval
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (anthropic SDK for the live path)
+        # Cap the major. Unpinned `pip install anthropic` pulled 1.0.0 on
+        # 2026-08-24 and broke messages.create(temperature=...). live_target
+        # is 1.0-compatible; the cap is so a future 2.x cannot surprise the
+        # weekly measurement the same way.
+        run: pip install 'anthropic>=0.122,<2'
+
+      - name: Require ANTHROPIC_API_KEY (fail loud, never downgrade to mock)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::ANTHROPIC_API_KEY is not set. The scheduled eval is a LIVE"
+            echo "::error::measurement and must not silently fall back to the mock —"
+            echo "::error::a mock row logged as a real run is what polluted the history."
+            exit 1
+          fi
+
+      - name: Run eval suite (live)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python scripts/run_eval.py --date "$(date -u +%F)"
+
+      - name: Render dashboard
+        run: |
+          python scripts/render_dashboard.py
+
+      - name: Commit results if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add benchmarks/results.jsonl benchmarks/scorecard.svg docs/index.html
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: weekly eval run [skip ci]"
+            git push
+          fi
